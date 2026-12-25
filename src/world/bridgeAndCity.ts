@@ -16,10 +16,20 @@ import {
   INTERIOR_BUILDING_VERTEX_SHADER,
 } from './shaders';
 import {
+  createExtrudedBoxGeometry,
+  createExtrudedBuildingShaftGeometry,
+  createMetricBoxGeometry,
+  sanitizeAndComputeTangents,
+} from './geometryUtils';
+import {
   createBridgeSteelTextures,
   createConcreteTexture,
   createHelipadTexture,
 } from './textures';
+
+const STEEL_UV_TILE_M = 18;
+const CONCRETE_UV_TILE_M = 22;
+const PODIUM_UV_TILE_M = 14;
 
 export interface WorldCollider {
   minX: number;
@@ -178,9 +188,18 @@ export function createBridgeAndCity(
     return obj;
   };
 
-  // Load high-resolution procedural PBR maps
+  // Load high-resolution procedural PBR maps (1:1 repeat paired with true metric UV unwrapping)
   const bridgeSteelTex = createBridgeSteelTextures();
+  bridgeSteelTex.map.repeat.set(1, 1);
+  bridgeSteelTex.normalMap.repeat.set(1, 1);
+  bridgeSteelTex.roughnessMap.repeat.set(1, 1);
+  bridgeSteelTex.metalnessMap.repeat.set(1, 1);
+  bridgeSteelTex.aoMap.repeat.set(1, 1);
   const concreteTex = createConcreteTexture();
+  concreteTex.map.repeat.set(1, 1);
+  concreteTex.normalMap.repeat.set(1, 1);
+  concreteTex.roughnessMap.repeat.set(1, 1);
+  concreteTex.aoMap.repeat.set(1, 1);
   const helipadTex = track(createHelipadTexture());
   disposables.push(bridgeSteelTex, concreteTex);
 
@@ -224,20 +243,27 @@ export function createBridgeAndCity(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: bridgeSteelTex.map,
-      bumpMap: bridgeSteelTex.bumpMap,
-      bumpScale: 0.25,
-      roughness: 0.44,
-      metalness: 0.56,
+      normalMap: bridgeSteelTex.normalMap,
+      normalScale: new THREE.Vector2(1.0, 1.0),
+      roughnessMap: bridgeSteelTex.roughnessMap,
+      roughness: 1.0,
+      metalnessMap: bridgeSteelTex.metalnessMap,
+      metalness: 1.0,
+      aoMap: bridgeSteelTex.aoMap,
+      aoMapIntensity: 0.85,
     }),
   );
   const concreteMat = track(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: concreteTex.map,
-      bumpMap: concreteTex.bumpMap,
-      bumpScale: 0.22,
-      roughness: 0.88,
-      metalness: 0.05,
+      normalMap: concreteTex.normalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: concreteTex.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.04,
+      aoMap: concreteTex.aoMap,
+      aoMapIntensity: 0.82,
     }),
   );
   const deckAsphaltMat = track(
@@ -311,7 +337,7 @@ export function createBridgeAndCity(
   median.position.set(deckCenterX, deckY + 2.4, bz);
   bridgeGroup.add(median);
 
-  const trussRailGeo = track(new THREE.BoxGeometry(totalDeckLen, 6.2, 2.4));
+  const trussRailGeo = track(createMetricBoxGeometry(totalDeckLen, 6.2, 2.4, STEEL_UV_TILE_M));
   for (const side of [-1, 1]) {
     const truss = new THREE.Mesh(trussRailGeo, steelMat);
     truss.position.set(deckCenterX, deckY - 1.5, bz + side * (deckWidth * 0.5 + 0.7));
@@ -320,11 +346,11 @@ export function createBridgeAndCity(
 
   // Twin tiered Art-Deco suspension towers + soft animated surf foam collars
   const towerPositions = [-towerHalfSpan, towerHalfSpan];
-  const legLowerGeo = track(new THREE.BoxGeometry(10.5, towerH * 0.48, 7.6));
-  const legMidGeo = track(new THREE.BoxGeometry(8.5, towerH * 0.34, 6.2));
-  const legTopGeo = track(new THREE.BoxGeometry(6.5, towerH * 0.24, 5.0));
-  const crossBeamGeo = track(new THREE.BoxGeometry(6.8, 7.2, deckWidth + 12));
-  const basePierGeo = track(new THREE.BoxGeometry(28, 36, deckWidth + 28));
+  const legLowerGeo = track(createMetricBoxGeometry(10.5, towerH * 0.48, 7.6, STEEL_UV_TILE_M));
+  const legMidGeo = track(createMetricBoxGeometry(8.5, towerH * 0.34, 6.2, STEEL_UV_TILE_M));
+  const legTopGeo = track(createMetricBoxGeometry(6.5, towerH * 0.24, 5.0, STEEL_UV_TILE_M));
+  const crossBeamGeo = track(createMetricBoxGeometry(6.8, 7.2, deckWidth + 12, STEEL_UV_TILE_M));
+  const basePierGeo = track(createMetricBoxGeometry(28, 36, deckWidth + 28, CONCRETE_UV_TILE_M));
   const beaconGeo = track(new THREE.SphereGeometry(2.1, 10, 8));
   const foamRingGeo = track(new THREE.PlaneGeometry(66, 86)).rotateX(-Math.PI / 2);
 
@@ -368,14 +394,14 @@ export function createBridgeAndCity(
 
   // Bridge abutment anchors seated deep into seabed with top FLUSH beneath the road deck
   const anchorH = 100;
-  const anchorGeo = track(new THREE.BoxGeometry(92, anchorH, deckWidth + 24));
+  const anchorGeo = track(createMetricBoxGeometry(92, anchorH, deckWidth + 24, CONCRETE_UV_TILE_M));
   const westAnchor = new THREE.Mesh(anchorGeo, concreteMat);
   westAnchor.position.set(startX - 42, deckY - 2.3 - anchorH * 0.5, bz);
   bridgeGroup.add(westAnchor);
 
-  const westViaductPier = new THREE.Mesh(basePierGeo, concreteMat);
+  const viaductPierGeo = track(createMetricBoxGeometry(28 * 0.85, 36 * 2.0, (deckWidth + 28) * 0.72, CONCRETE_UV_TILE_M));
+  const westViaductPier = new THREE.Mesh(viaductPierGeo, concreteMat);
   westViaductPier.position.set(startX - 155, deckY - 2.3 - 36, bz);
-  westViaductPier.scale.set(0.85, 2.0, 0.72);
   bridgeGroup.add(westViaductPier);
 
   const eastAnchor = new THREE.Mesh(anchorGeo, concreteMat);
@@ -515,7 +541,10 @@ export function createBridgeAndCity(
   const cityTotalW = city.size * cellSize;
 
   // Textured concrete coastal seawall foundation slab + promenade trim
-  const plinth = new THREE.Mesh(track(new THREE.BoxGeometry(cityTotalW + 30, 26, cityTotalW + 30)), concreteMat);
+  const plinth = new THREE.Mesh(
+    track(createMetricBoxGeometry(cityTotalW + 30, 26, cityTotalW + 30, 28)),
+    concreteMat,
+  );
   plinth.position.set(
     WORLD_LAYOUT.cityOriginX + cityTotalW * 0.5,
     baseY - 13.02,
@@ -525,15 +554,19 @@ export function createBridgeAndCity(
 
   const tileMatCache = new Map<string, THREE.MeshStandardMaterial>();
   const tileGeo = track(new THREE.PlaneGeometry(cellSize, cellSize)).rotateX(-Math.PI / 2);
+  sanitizeAndComputeTangents(tileGeo);
 
   const podiumMat = track(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: concreteTex.map,
-      bumpMap: concreteTex.bumpMap,
-      bumpScale: 0.14,
-      roughness: 0.72,
-      metalness: 0.12,
+      normalMap: concreteTex.normalMap,
+      normalScale: new THREE.Vector2(0.9, 0.9),
+      roughnessMap: concreteTex.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.06,
+      aoMap: concreteTex.aoMap,
+      aoMapIntensity: 0.78,
     }),
   );
   const darkMetalMat = track(
@@ -572,10 +605,10 @@ export function createBridgeAndCity(
     new THREE.Color(0x4e7c8c),
   ];
 
-  const unitBoxGeo = track(new THREE.BoxGeometry(1, 1, 1));
   const spireGeo = track(new THREE.CylinderGeometry(0.16, 0.78, 1, 8));
-  const crownCapGeo = track(new THREE.BoxGeometry(1, 1, 1));
+  sanitizeAndComputeTangents(spireGeo);
   const helipadPlaneGeo = track(new THREE.PlaneGeometry(1, 1)).rotateX(-Math.PI / 2);
+  sanitizeAndComputeTangents(helipadPlaneGeo);
   const treeCanopyGeo = track(new THREE.DodecahedronGeometry(3.2, 0));
   const treeTrunkGeo = track(new THREE.CylinderGeometry(0.35, 0.45, 4.0, 5));
 
@@ -672,23 +705,30 @@ export function createBridgeAndCity(
     const bh = b.height;
     const intMat = interiorMatPool[Math.floor(b.hueSeed * interiorMatPool.length) % interiorMatPool.length];
 
-    // 1. Stone/concrete architectural lobby podium + cornice band
+    // 1. Stone/concrete architectural extruded lobby podium + bevelled cornice band
     const podH = Math.min(12, bh * 0.14);
-    const pod = new THREE.Mesh(unitBoxGeo, podiumMat);
+    const podGeo = track(
+      createExtrudedBoxGeometry(bw * 1.08, podH, bd * 1.08, Math.min(0.6, podH * 0.14), PODIUM_UV_TILE_M, 1),
+    );
+    const pod = new THREE.Mesh(podGeo, podiumMat);
     pod.position.set(bx, groundY + podH * 0.5, bzPos);
-    pod.scale.set(bw * 1.08, podH, bd * 1.08);
     cityGroup.add(pod);
 
-    const lobbyCornice = new THREE.Mesh(crownCapGeo, darkMetalMat);
+    const lobbyCorniceGeo = track(
+      createExtrudedBoxGeometry(bw * 1.11, 1.2, bd * 1.11, 0.18, 12, 1),
+    );
+    const lobbyCornice = new THREE.Mesh(lobbyCorniceGeo, darkMetalMat);
     lobbyCornice.position.set(bx, groundY + podH + 0.6, bzPos);
-    lobbyCornice.scale.set(bw * 1.11, 1.2, bd * 1.11);
     cityGroup.add(lobbyCornice);
 
-    // 2. Primary interior-mapped glass curtain-wall shaft
+    // 2. Primary chamfered extruded interior-mapped glass curtain-wall shaft
     const mainH = b.style === 'stepped_deco' ? bh * 0.66 : b.style === 'podium_spire' ? bh * 0.76 : bh * 0.88;
-    const mainMesh = new THREE.Mesh(unitBoxGeo, intMat);
+    const shaftChamfer = Math.min(1.15, Math.min(bw, bd) * 0.06);
+    const mainShaftGeo = track(
+      createExtrudedBuildingShaftGeometry(bw, mainH, bd, shaftChamfer, PODIUM_UV_TILE_M),
+    );
+    const mainMesh = new THREE.Mesh(mainShaftGeo, intMat);
     mainMesh.position.set(bx, groundY + podH + mainH * 0.5, bzPos);
-    mainMesh.scale.set(bw, mainH, bd);
     cityGroup.add(mainMesh);
 
     // Record accurate skyscraper collision volume for real aircraft crashes
@@ -704,39 +744,53 @@ export function createBridgeAndCity(
 
     let topY = groundY + podH + mainH;
 
-    // 3. Stepped Art-Deco crown tier + horizontal cornice trims
+    // 3. Stepped Art-Deco crown tier + bevelled cornice trims
     if (b.style === 'stepped_deco' || b.style === 'podium_spire') {
       const upperH = bh - podH - mainH;
       if (upperH > 6) {
-        const tier = new THREE.Mesh(unitBoxGeo, intMat);
+        const tierGeo = track(
+          createExtrudedBuildingShaftGeometry(
+            bw * 0.72,
+            upperH,
+            bd * 0.72,
+            Math.min(0.95, Math.min(bw, bd) * 0.05),
+            PODIUM_UV_TILE_M,
+          ),
+        );
+        const tier = new THREE.Mesh(tierGeo, intMat);
         tier.position.set(bx, topY + upperH * 0.5, bzPos);
-        tier.scale.set(bw * 0.72, upperH, bd * 0.72);
         cityGroup.add(tier);
         topY += upperH;
       }
-      const trim = new THREE.Mesh(crownCapGeo, darkMetalMat);
+      const trimGeo = track(
+        createExtrudedBoxGeometry(bw * 0.77, 2.4, bd * 0.77, 0.22, 12, 1),
+      );
+      const trim = new THREE.Mesh(trimGeo, darkMetalMat);
       trim.position.set(bx, topY + 1.2, bzPos);
-      trim.scale.set(bw * 0.77, 2.4, bd * 0.77);
       cityGroup.add(trim);
       topY += 2.4;
     } else {
-      const parapet = new THREE.Mesh(crownCapGeo, darkMetalMat);
+      const parapetGeo = track(
+        createExtrudedBoxGeometry(bw * 1.03, 2.0, bd * 1.03, 0.22, 12, 1),
+      );
+      const parapet = new THREE.Mesh(parapetGeo, darkMetalMat);
       parapet.position.set(bx, topY + 1.0, bzPos);
-      parapet.scale.set(bw * 1.03, 2.0, bd * 1.03);
       cityGroup.add(parapet);
       topY += 2.0;
     }
 
-    // 4. Rooftop helipad decal OR mechanical cooling units & illuminated spire
+    // 4. Rooftop helipad decal OR extruded mechanical cooling penthouse & illuminated spire
     if (b.hasHelipad) {
       const pad = new THREE.Mesh(helipadPlaneGeo, helipadMat);
       pad.position.set(bx, topY + 0.12, bzPos);
       pad.scale.set(bw * 0.56, 1, bd * 0.56);
       cityGroup.add(pad);
     } else {
-      const mech = new THREE.Mesh(crownCapGeo, podiumMat);
+      const mechGeo = track(
+        createExtrudedBoxGeometry(bw * 0.34, 4.4, bd * 0.34, 0.28, 10, 1),
+      );
+      const mech = new THREE.Mesh(mechGeo, podiumMat);
       mech.position.set(bx - bw * 0.1, topY + 2.2, bzPos + bd * 0.08);
-      mech.scale.set(bw * 0.34, 4.4, bd * 0.34);
       cityGroup.add(mech);
     }
 

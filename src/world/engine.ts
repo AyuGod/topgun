@@ -46,7 +46,13 @@ import { FlightAudioEngine } from './audio';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { createBridgeAndCity, type BridgeAndCitySystem } from './bridgeAndCity';
 import { createClipmapTerrain, type ClipmapSystem } from './clipmapTerrain';
-import { createGlowSpriteTexture, createSoftSmokeSpriteTexture } from './textures';
+import { createPostProcessingPipeline, type PostProcessingPipeline } from './postEffects';
+import {
+  configurePbrResolution,
+  createGlowSpriteTexture,
+  createSoftSmokeSpriteTexture,
+  setTextureMaxAnisotropy,
+} from './textures';
 
 interface EnemyActor {
   id: number;
@@ -141,7 +147,7 @@ interface ShockwaveRing {
   isWaterRing: boolean;
 }
 
-const MAX_SMOKE = 2200;
+const MAX_SMOKE = 3200;
 const MAX_FIRE = 760;
 const MAX_SHOCKWAVES = 8;
 const MAX_PROJECTILES = 360;
@@ -191,9 +197,9 @@ const PARTICLE_FRAGMENT_SHADER = /* glsl */ `
       vec3 n = normalize(vec3(p.x, -p.y, sqrt(max(0.08, 1.0 - min(r2, 0.92)))));
       float ndl = dot(n, normalize(uSunViewDir));
       float wrap = clamp(ndl * 0.52 + 0.56, 0.25, 1.08);
-      vec3 shadowTint = vec3(0.56, 0.65, 0.78); // cool Rayleigh sky belly shadow
-      vec3 sunTint = vec3(1.16, 1.04, 0.88);    // golden sunlit cloud crown
-      vec3 volLight = mix(shadowTint, sunTint, smoothstep(0.28, 0.95, wrap));
+      vec3 shadowTint = vec3(0.74, 0.82, 0.92); // crisp cool Rayleigh sky belly shadow
+      vec3 sunTint = vec3(1.18, 1.12, 1.02);    // warm sunlit cloud crown
+      vec3 volLight = mix(shadowTint, sunTint, smoothstep(0.24, 0.92, wrap));
       // Subtle rim scattering around soft outer edges
       float rim = pow(clamp(r2, 0.0, 1.0), 1.4) * 0.14;
       vec3 litCol = vColor * tex.rgb * volLight + vec3(0.96, 0.92, 0.84) * rim * max(0.0, ndl);
@@ -285,6 +291,9 @@ const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 const _v3 = new THREE.Vector3();
 const _v4 = new THREE.Vector3();
+const _v5 = new THREE.Vector3();
+const _v6 = new THREE.Vector3();
+const _aftOff = new THREE.Vector3();
 const _projV = new THREE.Vector3();
 const _leadV = new THREE.Vector3();
 const _camDesired = new THREE.Vector3();
@@ -344,6 +353,7 @@ export class MachHorizonEngine {
   private throttle = 0.88;
   private afterburner = false;
   private prevAfterburner = false;
+  private burnerIgnition = 0;
   private pitchVel = 0;
   private rollVel = 0;
   private gForce = 1.0;
@@ -433,6 +443,7 @@ export class MachHorizonEngine {
   private shockWriteIdx = 0;
 
   // Lightweight GPU radial motion blur pass copied from the already tone-mapped framebuffer
+  private postPipeline: PostProcessingPipeline | null = null;
   private blurTex: THREE.FramebufferTexture;
   private postScene: THREE.Scene;
   private postCamera: THREE.OrthographicCamera;
@@ -486,6 +497,11 @@ export class MachHorizonEngine {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
+    // Configure procedural PBR resolution (4K hero textures on GPUs, lean 512px on software WebGL) & max anisotropy
+    const maxGpuTex = this.renderer.capabilities.maxTextureSize || 2048;
+    configurePbrResolution(this.isSoftwareGl ? 512 : Math.min(4096, maxGpuTex));
+    setTextureMaxAnisotropy(this.renderer.capabilities.getMaxAnisotropy());
+
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x6e9bc7);
     // Exponential atmospheric fog matching the Rayleigh horizon for natural aerial depth
@@ -493,47 +509,66 @@ export class MachHorizonEngine {
 
     this.camera = new THREE.PerspectiveCamera(58, this.viewportW / this.viewportH, 0.8, 64000);
 
+    // Helper: compress Three.js Sky.js raw HDR sun disc + runaway Mie skyInscatter lobe + cloud sunColor
+    // so the sky halo stays vivid and below bloom threshold while only the crisp solar disc blooms.
+    const patchSkyShader = (mat: THREE.ShaderMaterial) => {
+      mat.fragmentShader = mat.fragmentShader
+        .replace('760.0 * sundisc', '6.5 * sundisc')
+        .replace('min( vSunE * Fex, 80.0 )', 'min( vSunE * Fex, 1.8 )')
+        .replace(
+          'vec3 skyInscatter = Lin * 0.04 + vec3( 0.0, 0.0003, 0.00075 );',
+          'vec3 rawInscatter = Lin * 0.022 + vec3( 0.0, 0.0003, 0.00075 );\n\t\t\tvec3 skyInscatter = rawInscatter / ( 1.0 + rawInscatter * 0.62 );',
+        )
+        .replace(
+          'vec3 sunColor = vSunE * vSunFex * mix( 0.011, 0.028, smoothstep( 0.0, 0.5, vSunDirection.y ) );',
+          'vec3 sunColor = min( vSunE * vSunFex * mix( 0.011, 0.024, smoothstep( 0.0, 0.5, vSunDirection.y ) ), vec3( 1.65 ) );',
+        );
+      mat.needsUpdate = true;
+    };
+
     // 1. Physical Three.js Preetham Sky shader with ozone absorption & built-in drifting volumetric clouds
     this.sky = new Sky();
     this.sky.scale.setScalar(48000);
     const skyUniforms = this.sky.material.uniforms;
     skyUniforms['rayleigh'].value = 1.45;
-    skyUniforms['mieCoefficient'].value = 0.0032;
-    skyUniforms['mieDirectionalG'].value = 0.84;
+    skyUniforms['mieCoefficient'].value = 0.0020;
+    skyUniforms['mieDirectionalG'].value = 0.86;
     skyUniforms['sunPosition'].value.copy(this.sunDir).multiplyScalar(10000);
-    skyUniforms['sunSize'].value = 0.92;
+    skyUniforms['sunSize'].value = 0.68;
     skyUniforms['cloudScale'].value = 0.00024;
     skyUniforms['cloudSpeed'].value = 0.000028;
     skyUniforms['cloudCoverage'].value = 0.42;
     skyUniforms['cloudDensity'].value = 0.56;
     skyUniforms['cloudElevation'].value = 0.46;
     skyUniforms['showSunDisc'].value = 1;
+    patchSkyShader(this.sky.material);
     this.sky.frustumCulled = false;
     this.scene.add(this.sky);
 
-    // 2. HDR Environment Map baked via PMREMGenerator from a dedicated Sky dome (showSunDisc = 0) + HDR solar lobe
+    // 2. HDR Environment Map baked via PMREMGenerator from a matching patched Sky dome (showSunDisc = 0) + balanced solar lobe
     const envScene = new THREE.Scene();
     const envSky = new Sky();
     envSky.scale.setScalar(80);
     const envUniforms = envSky.material.uniforms;
     envUniforms['rayleigh'].value = 1.45;
-    envUniforms['mieCoefficient'].value = 0.0032;
-    envUniforms['mieDirectionalG'].value = 0.84;
+    envUniforms['mieCoefficient'].value = 0.0020;
+    envUniforms['mieDirectionalG'].value = 0.86;
     envUniforms['sunPosition'].value.copy(this.sunDir).multiplyScalar(10000);
     envUniforms['cloudCoverage'].value = 0.35;
     envUniforms['showSunDisc'].value = 0; // avoid harsh specular ringing in PMREM mip chain
+    patchSkyShader(envSky.material);
     envScene.add(envSky);
 
     const envSunGeo = new THREE.SphereGeometry(3.2, 16, 12);
-    const envSunMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(7.5, 6.1, 4.2) });
+    const envSunMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(3.4, 2.7, 1.9) });
     const envSun = new THREE.Mesh(envSunGeo, envSunMat);
     envSun.position.copy(this.sunDir).multiplyScalar(36);
     envScene.add(envSun);
     const envHaloGeo = new THREE.SphereGeometry(8.5, 16, 12);
     const envHaloMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(2.2, 1.65, 1.05),
+      color: new THREE.Color(1.35, 1.05, 0.72),
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.30,
     });
     const envHalo = new THREE.Mesh(envHaloGeo, envHaloMat);
     envHalo.position.copy(this.sunDir).multiplyScalar(37);
@@ -655,10 +690,11 @@ export class MachHorizonEngine {
       const flameMat = new THREE.MeshBasicMaterial({
         color: 0xffd27a,
         transparent: true,
-        opacity: 0.9,
+        opacity: 0.94,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         side: THREE.DoubleSide,
+        toneMapped: false,
       });
       const flame = new THREE.Mesh(mFlameGeo, flameMat);
       flame.position.z = -2.05;
@@ -742,6 +778,7 @@ export class MachHorizonEngine {
     this.smokeGeo = smokePool.geo;
     this.smokeMat = smokePool.mat;
     this.smokePoints = smokePool.points;
+    this.smokePoints.renderOrder = 8;
     this.smokeParticles = smokePool.list;
 
     const firePool = makeSpritePool(MAX_FIRE, this.fireTex, THREE.AdditiveBlending, false);
@@ -789,6 +826,7 @@ export class MachHorizonEngine {
       Math.max(1, Math.floor(this.viewportW * pr)),
       Math.max(1, Math.floor(this.viewportH * pr)),
     );
+    this.blurTex.colorSpace = THREE.NoColorSpace;
     this.blurTex.minFilter = THREE.LinearFilter;
     this.blurTex.magFilter = THREE.LinearFilter;
     this.blurTex.generateMipmaps = false;
@@ -809,6 +847,18 @@ export class MachHorizonEngine {
     });
     this.postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.postMat);
     this.postScene.add(this.postQuad);
+
+    // 11. HDR EffectComposer chain on hardware GPUs:
+    //     RenderPass → HorizonAoPass (depth GTAO/SSAO) → UnrealBloomPass → SMAAPass → OutputPass
+    if (!this.isSoftwareGl) {
+      this.postPipeline = createPostProcessingPipeline(
+        this.renderer,
+        this.scene,
+        this.camera,
+        this.viewportW,
+        this.viewportH,
+      );
+    }
 
     // Seed initial scenic pose & enemy wave so the live title tour looks dramatic immediately
     this.resetPlayerToSortieStart();
@@ -1703,6 +1753,7 @@ export class MachHorizonEngine {
     this.camera.aspect = this.viewportW / this.viewportH;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(this.viewportW, this.viewportH);
+    this.postPipeline?.resize(this.viewportW, this.viewportH);
     this.smokeMat.uniforms.uScale.value = this.viewportH * 0.85;
     this.fireMat.uniforms.uScale.value = this.viewportH * 0.85;
     const pr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2);
@@ -1711,6 +1762,7 @@ export class MachHorizonEngine {
       Math.max(1, Math.floor(this.viewportW * pr)),
       Math.max(1, Math.floor(this.viewportH * pr)),
     );
+    this.blurTex.colorSpace = THREE.NoColorSpace;
     this.blurTex.minFilter = THREE.LinearFilter;
     this.blurTex.magFilter = THREE.LinearFilter;
     this.blurTex.generateMipmaps = false;
@@ -1718,9 +1770,14 @@ export class MachHorizonEngine {
   }
 
   private renderFrame() {
-    // Always render scene directly to default framebuffer so PBR tone mapping & sRGB match 100% identically
-    this.renderer.setRenderTarget(null);
-    this.renderer.render(this.scene, this.camera);
+    if (this.postPipeline) {
+      // Hardware GPU HDR chain: RenderPass → HorizonAoPass → UnrealBloomPass → SMAAPass → OutputPass
+      this.postPipeline.render();
+    } else {
+      // Software WebGL fallback: direct ACESFilmicToneMapping + SRGBColorSpace render
+      this.renderer.setRenderTarget(null);
+      this.renderer.render(this.scene, this.camera);
+    }
     if (this.blurIntensity > 0.01 && this.phase === 'playing') {
       this.postMat.uniforms.uStrength.value = this.blurIntensity;
       this.postMat.uniforms.uBurner.value = this.afterburner ? 1.0 : Math.max(0, (speedToMach(this.playerSpeed) - 0.85) * 3.0);
@@ -1966,8 +2023,10 @@ export class MachHorizonEngine {
     this.afterburner = this.throttle > 1.02;
     if (this.afterburner && !this.prevAfterburner && this.phase === 'playing') {
       this.audio.playAfterburnerIgnite();
+      this.burnerIgnition = 1.0;
       this.trauma = Math.min(1, this.trauma + 0.1);
     }
+    this.burnerIgnition *= Math.exp(-3.2 * dt);
     this.prevAfterburner = this.afterburner;
 
     const targetSpeed =
@@ -2639,51 +2698,81 @@ export class MachHorizonEngine {
   }
 
   private updateVortices(dt: number) {
+    // Always keep ribbon shaders animating every frame (never freeze on skipped emit frames)
+    this.playerLeftVortex.material.uniforms.uTime.value = this.elapsedTime;
+    this.playerRightVortex.material.uniforms.uTime.value = this.elapsedTime + 1.37;
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      e.leftVortex.material.uniforms.uTime.value = this.elapsedTime + e.id * 0.7;
+      e.rightVortex.material.uniforms.uTime.value = this.elapsedTime + e.id * 0.7 + 1.1;
+    }
+
     this.vortexTimer += dt;
-    const emit = this.vortexTimer >= (this.isSoftwareGl ? 0.01 : 0.024);
+    const emit = this.vortexTimer >= (this.isSoftwareGl ? 0.01 : 0.014);
     if (!emit) return;
     this.vortexTimer = 0;
 
     this.playerRig.root.updateMatrixWorld(true);
     this.playerRig.leftTipAnchor.getWorldPosition(_v1);
     this.playerRig.rightTipAnchor.getWorldPosition(_v2);
-    const turnLoad = Math.max(0, this.gForce - 1.0) * 0.45 + Math.abs(this.rollVel) * 0.28 + Math.abs(this.pitchVel) * 0.32;
-    const speedLoad = Math.max(0, (this.playerAccel - 10) / 42) + (this.afterburner ? 0.38 : 0);
-    const gIntensity = Math.min(1, 0.22 + turnLoad + speedLoad);
-    this.playerLeftVortex.pushPoint(_v1, this.camera.position, 0.34 + gIntensity * 0.56, 0.28 + gIntensity * 0.56);
-    this.playerRightVortex.pushPoint(_v2, this.camera.position, 0.34 + gIntensity * 0.56, 0.28 + gIntensity * 0.56);
+    this.playerRig.leftLerxAnchor.getWorldPosition(_v3);
+    this.playerRig.rightLerxAnchor.getWorldPosition(_v4);
+    const turnLoad = Math.max(0, this.gForce - 1.05) * 0.58 + Math.abs(this.rollVel) * 0.28 + Math.abs(this.pitchVel) * 0.42;
+    const accelMag = Math.abs(this.playerAccel);
+    const speedLoad = Math.max(0, (accelMag - 8) / 42) + (this.afterburner ? 0.14 : 0);
+    const turnIntensity = Math.min(1, turnLoad * 0.85 + speedLoad * 0.35);
+    const gIntensity = Math.min(1, 0.12 + turnIntensity);
+    const ribbonWidth = 0.22 + turnIntensity * 0.44;
+    const ribbonAlpha = Math.min(0.80, 0.10 + turnIntensity * 0.70);
+    this.playerLeftVortex.pushPoint(_v1, this.camera.position, ribbonWidth, ribbonAlpha);
+    this.playerRightVortex.pushPoint(_v2, this.camera.position, ribbonWidth, ribbonAlpha);
 
-    // Real-life wingtip vortex smoke & LERX over-wing condensation sheets during turns, banks & speed changes!
+    // Subtle accenting wingtip & LERX condensation puffs (kept tight so they never flood the frame in white haze)
     const mach = speedToMach(this.playerSpeed);
     const wingVaporTrigger =
-      turnLoad > 0.22 ||
-      Math.abs(this.playerRoll) > 0.24 ||
-      this.playerAccel > 14 ||
-      this.afterburner ||
-      mach > 0.78;
+      turnLoad > 0.14 ||
+      Math.abs(this.playerRoll) > 0.18 ||
+      accelMag > 8 ||
+      this.afterburner;
     if (wingVaporTrigger) {
       const vaporAlpha = Math.min(
-        0.56,
-        0.16 + turnLoad * 0.26 + speedLoad * 0.22 + Math.max(0, mach - 0.75) * 0.35,
+        0.42,
+        0.12 + turnLoad * 0.20 + speedLoad * 0.12,
       );
-      const puffSize = 2.0 + gIntensity * 1.9;
-      // Billowing white vortex trails off both wingtips
-      this.spawnSmokePuff(_v1, 0xf4f8fc, puffSize * 0.82, 1.4 + gIntensity * 1.1, vaporAlpha * 0.78, 3.6 + gIntensity * 1.2, 0, 0.4, 0);
-      this.spawnSmokePuff(_v2, 0xf4f8fc, puffSize * 0.82, 1.4 + gIntensity * 1.1, vaporAlpha * 0.78, 3.6 + gIntensity * 1.2, 0, 0.4, 0);
-      // Thick sweeping condensation plumes off both Leading-Edge Root Extensions (LERX)
-      this.playerRig.leftLerxAnchor.getWorldPosition(_v3);
-      this.playerRig.rightLerxAnchor.getWorldPosition(_v4);
-      this.spawnSmokePuff(_v3, 0xf8fbff, puffSize, 1.8 + gIntensity * 1.2, vaporAlpha, 2.8 + gIntensity * 0.9, 0, 0.7, 0);
-      this.spawnSmokePuff(_v4, 0xf8fbff, puffSize, 1.8 + gIntensity * 1.2, vaporAlpha, 2.8 + gIntensity * 0.9, 0, 0.7, 0);
+      const puffSize = 1.45 + gIntensity * 1.25;
+      const puffLife = 0.80 + gIntensity * 0.55;
+      const puffGrow = 2.6 + gIntensity * 2.4;
+      _aftOff.set(0, 0, 1).applyQuaternion(this.playerRig.root.quaternion).multiplyScalar(2.6);
+      _v5.copy(_v1).add(_aftOff);
+      _v6.copy(_v2).add(_aftOff);
+      this.spawnSmokePuff(
+        _v5, 0xf6f9fe, puffSize, puffLife, vaporAlpha * 0.82, puffGrow,
+        (Math.random() - 0.5) * 1.2 - 0.8, 0.25 + (Math.random() - 0.5) * 0.9, (Math.random() - 0.5) * 1.2,
+      );
+      this.spawnSmokePuff(
+        _v6, 0xf6f9fe, puffSize, puffLife, vaporAlpha * 0.82, puffGrow,
+        (Math.random() - 0.5) * 1.2 + 0.8, 0.25 + (Math.random() - 0.5) * 0.9, (Math.random() - 0.5) * 1.2,
+      );
+      if (turnLoad > 0.28) {
+        this.spawnSmokePuff(
+          _v3, 0xf9fcff, puffSize * 0.95, puffLife * 0.72, vaporAlpha * 0.62, puffGrow * 0.82,
+          -0.4, 0.45 + Math.random() * 0.6, (Math.random() - 0.5) * 1.0,
+        );
+        this.spawnSmokePuff(
+          _v4, 0xf9fcff, puffSize * 0.95, puffLife * 0.72, vaporAlpha * 0.62, puffGrow * 0.82,
+          0.4, 0.45 + Math.random() * 0.6, (Math.random() - 0.5) * 1.0,
+        );
+      }
     }
 
-    // Wispy high-speed twin exhaust condensation contrails on mil/afterburner thrust
+    // Wispy high-speed twin exhaust heat/condensation contrails on mil/afterburner thrust
     if (mach > 0.80 || this.afterburner) {
       this.playerRig.leftExhaustAnchor.getWorldPosition(_v3);
       this.playerRig.rightExhaustAnchor.getWorldPosition(_v4);
-      const exAlpha = this.afterburner ? 0.14 : 0.08;
-      this.spawnSmokePuff(_v3, 0xf6f8fc, 2.2, 1.1, exAlpha, 4.6, 0, 0.2, 0);
-      this.spawnSmokePuff(_v4, 0xf6f8fc, 2.2, 1.1, exAlpha, 4.6, 0, 0.2, 0);
+      const exAlpha = this.afterburner ? 0.22 : 0.10;
+      const exColor = this.afterburner ? 0xf6efe6 : 0xf2f6fb;
+      this.spawnSmokePuff(_v3, exColor, 2.8, 1.15, exAlpha, 6.2, (Math.random() - 0.5) * 2.2, 0.4, (Math.random() - 0.5) * 2.2);
+      this.spawnSmokePuff(_v4, exColor, 2.8, 1.15, exAlpha, 6.2, (Math.random() - 0.5) * 2.2, 0.4, (Math.random() - 0.5) * 2.2);
     }
 
     // Player hull damage smoke & sparks on fin/wing
@@ -2701,19 +2790,33 @@ export class MachHorizonEngine {
       e.rig.root.updateMatrixWorld(true);
       e.rig.leftTipAnchor.getWorldPosition(_v3);
       e.rig.rightTipAnchor.getWorldPosition(_v4);
-      const eg = Math.min(1, 0.25 + (e.gForce - 1.0) * 0.42 + (e.throttle > 1.0 ? 0.28 : 0));
-      e.leftVortex.pushPoint(_v3, this.camera.position, 0.28 + eg * 0.42, 0.28 + eg * 0.52);
-      e.rightVortex.pushPoint(_v4, this.camera.position, 0.28 + eg * 0.42, 0.28 + eg * 0.52);
+      const eg = Math.min(1, 0.25 + (e.gForce - 1.0) * 0.45 + (e.throttle > 1.0 ? 0.28 : 0));
+      e.leftVortex.material.uniforms.uTime.value = this.elapsedTime + e.id * 0.7;
+      e.rightVortex.material.uniforms.uTime.value = this.elapsedTime + e.id * 0.7 + 1.1;
+      e.leftVortex.pushPoint(_v3, this.camera.position, 0.42 + eg * 0.62, 0.18 + eg * 0.32);
+      e.rightVortex.pushPoint(_v4, this.camera.position, 0.42 + eg * 0.62, 0.18 + eg * 0.32);
 
-      // Enemy high-G wingtip & LERX condensation smoke during hard break-turns, jinks & climbs!
-      if (e.gForce > 1.38 || e.aiState === 'break_evade' || e.throttle > 1.02) {
-        const eAlpha = Math.min(0.46, 0.2 + eg * 0.24);
-        this.spawnSmokePuff(_v3, 0xf2f7ff, 1.7 + eg * 1.1, 1.0, eAlpha * 0.72, 3.2, 0, 0.3, 0);
-        this.spawnSmokePuff(_v4, 0xf2f7ff, 1.7 + eg * 1.1, 1.0, eAlpha * 0.72, 3.2, 0, 0.3, 0);
-        e.rig.leftLerxAnchor.getWorldPosition(_v3);
-        e.rig.rightLerxAnchor.getWorldPosition(_v4);
-        this.spawnSmokePuff(_v3, 0xf4f9ff, 2.0 + eg * 1.2, 1.3, eAlpha, 2.8, 0, 0.5, 0);
-        this.spawnSmokePuff(_v4, 0xf4f9ff, 2.0 + eg * 1.2, 1.3, eAlpha, 2.8, 0, 0.5, 0);
+      // Enemy high-G wingtip & LERX condensation clouds during hard break-turns, jinks & climbs!
+      if (e.gForce > 1.24 || e.aiState === 'break_evade' || e.throttle > 0.96) {
+        const eAlpha = Math.min(0.54, 0.22 + eg * 0.28);
+        this.spawnSmokePuff(
+          _v3, 0xf5f9ff, 2.8 + eg * 1.8, 1.3 + eg * 0.8, eAlpha * 0.82, 6.2 + eg * 3.8,
+          (Math.random() - 0.5) * 3.0, 0.4 + (Math.random() - 0.4) * 1.8, (Math.random() - 0.5) * 2.8,
+        );
+        this.spawnSmokePuff(
+          _v4, 0xf5f9ff, 2.8 + eg * 1.8, 1.3 + eg * 0.8, eAlpha * 0.82, 6.2 + eg * 3.8,
+          (Math.random() - 0.5) * 3.0, 0.4 + (Math.random() - 0.4) * 1.8, (Math.random() - 0.5) * 2.8,
+        );
+        e.rig.leftLerxAnchor.getWorldPosition(_v5);
+        e.rig.rightLerxAnchor.getWorldPosition(_v6);
+        this.spawnSmokePuff(
+          _v5, 0xf8fbff, 3.0 + eg * 1.9, 1.2 + eg * 0.7, eAlpha, 6.8 + eg * 4.2,
+          (Math.random() - 0.5) * 2.4, 0.6 + Math.random() * 1.4, (Math.random() - 0.5) * 2.2,
+        );
+        this.spawnSmokePuff(
+          _v6, 0xf8fbff, 3.0 + eg * 1.9, 1.2 + eg * 0.7, eAlpha, 6.8 + eg * 4.2,
+          (Math.random() - 0.5) * 2.4, 0.6 + Math.random() * 1.4, (Math.random() - 0.5) * 2.2,
+        );
       }
 
       // Persistent realistic damage smoke from enemies' fins and wings!
@@ -2771,8 +2874,8 @@ export class MachHorizonEngine {
       p.size += p.grow * dt;
       p.rot += p.rotSpeed * dt;
 
-      // Soft ease-in / smooth exponential fade-out
-      const env = Math.min(1, t * 8.0) * Math.pow(1 - t, 1.35);
+      // Fast immediate fade-in so wingtip/LERX condensation forms right off the wing instead of behind the camera
+      const env = Math.min(1, 0.62 + t * 28.0) * Math.pow(1 - t, 1.25);
       pArr[i * 3] = p.pos.x;
       pArr[i * 3 + 1] = p.pos.y;
       pArr[i * 3 + 2] = p.pos.z;
@@ -2824,7 +2927,7 @@ export class MachHorizonEngine {
     const mach = speedToMach(this.playerSpeed);
     const shockI = computeShockDiamondIntensity(this.throttle);
     const vaporI = computeVaporConeIntensity(mach);
-    this.playerRig.updateEffects(this.elapsedTime, shockI, vaporI, this.playerHitFlash);
+    this.playerRig.updateEffects(this.elapsedTime, shockI, vaporI, this.playerHitFlash, this.burnerIgnition);
 
     for (const e of this.enemies) {
       e.rig.root.position.copy(e.pos);
@@ -2836,6 +2939,7 @@ export class MachHorizonEngine {
         eShock,
         eVapor * 0.7,
         Math.max(e.hitFlash, e.telegraphTimer > 0 && Math.sin(this.elapsedTime * 35) > 0 ? 0.85 : 0),
+        0,
       );
     }
 
@@ -2857,8 +2961,13 @@ export class MachHorizonEngine {
         rig.flame.visible = p.ignited;
         if (p.ignited) {
           const flick = 0.85 + Math.random() * 0.45;
-          rig.flame.scale.set(1.0, 1.0, flick * (p.isPlayer ? 1.25 : 0.95));
-          rig.flameMat.color.setHex(p.isPlayer ? 0xffe494 : 0xff9442);
+          rig.flame.scale.set(1.0 + (flick - 1.0) * 0.25, 1.0 + (flick - 1.0) * 0.25, flick * (p.isPlayer ? 1.35 : 1.05));
+          // True HDR flame radiance feeding UnrealBloomPass -> ACESFilmicToneMapping OutputPass
+          if (p.isPlayer) {
+            rig.flameMat.color.setRGB(3.4 * flick, 2.0 * flick, 0.55 * flick);
+          } else {
+            rig.flameMat.color.setRGB(3.6 * flick, 1.35 * flick, 0.35 * flick);
+          }
         }
       }
     }
@@ -3127,6 +3236,7 @@ export class MachHorizonEngine {
     for (const r of this.missileRigs) r.flameMat.dispose();
     this.sky.geometry.dispose();
     this.sky.material.dispose();
+    this.postPipeline?.dispose();
     this.blurTex.dispose();
     this.postQuad.geometry.dispose();
     this.postMat.dispose();

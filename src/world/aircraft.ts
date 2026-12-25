@@ -22,7 +22,18 @@ import {
   VORTEX_RIBBON_FRAGMENT_SHADER,
   VORTEX_RIBBON_VERTEX_SHADER,
 } from './shaders';
+import {
+  createExtrudedBoxGeometry,
+  createMetricBoxGeometry,
+  createMirroredWingGeometry,
+  sanitizeAndComputeTangents,
+  unwrapBoxUVs,
+  unwrapCylinderMetricUVs,
+  unwrapLatheArcLengthUVs,
+} from './geometryUtils';
 import { createJetPbrTextures } from './textures';
+
+const JET_UV_TILE_M = 3.8;
 
 export interface VortexRibbon {
   mesh: THREE.Mesh;
@@ -60,7 +71,13 @@ export interface FighterJetRig {
   strobeMesh: THREE.Mesh;
   strobeMat: THREE.MeshBasicMaterial;
   hitFlashMaterials: THREE.MeshStandardMaterial[];
-  updateEffects(time: number, shockIntensity: number, vaporIntensity: number, hitFlash: number): void;
+  updateEffects(
+    time: number,
+    shockIntensity: number,
+    vaporIntensity: number,
+    hitFlash: number,
+    ignitionFlash?: number,
+  ): void;
   dispose(): void;
 }
 
@@ -82,6 +99,8 @@ function createWingGeometry(): THREE.ExtrudeGeometry {
   });
   geo.rotateX(-Math.PI / 2);
   geo.translate(0, 0.07, 0);
+  unwrapBoxUVs(geo, JET_UV_TILE_M, 'wing');
+  sanitizeAndComputeTangents(geo);
   return geo;
 }
 
@@ -101,6 +120,8 @@ function createLerxGeometry(): THREE.ExtrudeGeometry {
   });
   geo.rotateX(-Math.PI / 2);
   geo.translate(0, 0.05, 0);
+  unwrapBoxUVs(geo, JET_UV_TILE_M, 'wing');
+  sanitizeAndComputeTangents(geo);
   return geo;
 }
 
@@ -120,6 +141,8 @@ function createTailFinGeometry(): THREE.ExtrudeGeometry {
   });
   geo.rotateY(Math.PI / 2);
   geo.translate(-0.07, 0, 1.35);
+  unwrapBoxUVs(geo, JET_UV_TILE_M, 'fin');
+  sanitizeAndComputeTangents(geo);
   return geo;
 }
 
@@ -178,46 +201,64 @@ export function createFighterJet(
               seed: 404,
             };
 
-  const pbr = createJetPbrTextures(palette.baseHex, palette.secHex, palette.accHex, palette.seed);
+  const isHero = variant === 'player';
+  const pbr = createJetPbrTextures(
+    palette.baseHex,
+    palette.secHex,
+    palette.accHex,
+    palette.seed,
+    isHero,
+  );
   disposables.push(pbr);
 
   const hullMat = track(
     new THREE.MeshPhysicalMaterial({
       color: 0xffffff,
       map: pbr.map,
+      normalMap: pbr.normalMap,
+      normalScale: new THREE.Vector2(0.88, 0.88),
       roughnessMap: pbr.roughnessMap,
-      bumpMap: pbr.bumpMap,
-      bumpScale: 0.08,
-      roughness: 0.22,
-      metalness: 0.88,
-      clearcoat: 0.82,
-      clearcoatRoughness: 0.12,
-      reflectivity: 1.0,
-      envMapIntensity: 2.05,
+      roughness: 1.0, // driven by linear roughnessMap (0.16 bare wear .. 0.78 grime)
+      metalnessMap: pbr.metalnessMap,
+      metalness: 1.0, // driven by linear metalnessMap (0.28 grime .. 0.96 worn edges)
+      aoMap: pbr.aoMap,
+      aoMapIntensity: 0.72,
+      anisotropy: 0.62,
+      anisotropyRotation: Math.PI * 0.5,
+      clearcoat: 0.54,
+      clearcoatRoughness: 0.18,
+      reflectivity: 0.9,
+      envMapIntensity: 1.32,
     }),
   );
   const trimMat = track(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       color: palette.trim,
-      roughness: 0.26,
-      metalness: 0.74,
+      roughness: 0.28,
+      metalness: 0.78,
+      anisotropy: 0.45,
+      anisotropyRotation: Math.PI * 0.5,
       envMapIntensity: 1.55,
     }),
   );
   const accentMat = track(
     new THREE.MeshStandardMaterial({
       color: palette.accent,
-      roughness: 0.28,
-      metalness: 0.48,
+      roughness: 0.30,
+      metalness: 0.42,
       envMapIntensity: 1.35,
     }),
   );
   const titaniumMat = track(
-    new THREE.MeshStandardMaterial({
-      color: 0x454d58,
-      roughness: 0.14,
+    new THREE.MeshPhysicalMaterial({
+      color: 0x4b5460,
+      roughness: 0.18,
       metalness: 0.98,
-      envMapIntensity: 2.4,
+      anisotropy: 0.9,
+      anisotropyRotation: 0,
+      iridescence: 0.32,
+      iridescenceIOR: 1.48,
+      envMapIntensity: 2.35,
     }),
   );
   const canopyMat = track(
@@ -245,11 +286,13 @@ export function createFighterJet(
       color: 0xffc66d,
       transparent: true,
       opacity: 0.65,
+      toneMapped: false,
     }),
   );
 
-  // 1. Sculpted twin-engine center fuselage + raised dorsal avionics spine
-  const fuselage = new THREE.Mesh(track(new THREE.BoxGeometry(2.05, 0.96, 8.8)), hullMat);
+  // 1. Sculpted twin-engine center fuselage (chamfered extruded chine hull) + raised dorsal avionics spine
+  const fuselageGeo = track(createExtrudedBoxGeometry(2.05, 0.96, 8.8, 0.10, JET_UV_TILE_M, 2));
+  const fuselage = new THREE.Mesh(fuselageGeo, hullMat);
   fuselage.position.set(0, 0.08, 0.55);
   body.add(fuselage);
 
@@ -260,7 +303,9 @@ export function createFighterJet(
     new THREE.Vector2(0.05, -6.2),
   ];
   const spineGeo = track(new THREE.LatheGeometry(dorsalSpinePts, 12));
+  unwrapLatheArcLengthUVs(spineGeo, dorsalSpinePts, 12, JET_UV_TILE_M, 0.85);
   spineGeo.rotateX(Math.PI / 2);
+  sanitizeAndComputeTangents(spineGeo);
   const spine = new THREE.Mesh(spineGeo, hullMat);
   spine.position.set(0, 0.44, 4.95);
   spine.scale.set(1.05, 0.58, 1.0);
@@ -275,20 +320,26 @@ export function createFighterJet(
     new THREE.Vector2(0.05, -4.5),
   ];
   const noseGeo = track(new THREE.LatheGeometry(nosePts, 20));
+  unwrapLatheArcLengthUVs(noseGeo, nosePts, 20, JET_UV_TILE_M, 0.82);
   noseGeo.rotateX(Math.PI / 2);
+  sanitizeAndComputeTangents(noseGeo);
   const nose = new THREE.Mesh(noseGeo, hullMat);
   nose.position.set(0, 0.06, -3.8);
   nose.scale.set(1.04, 0.56, 1.0);
   body.add(nose);
 
   const radomeTipGeo = track(new THREE.ConeGeometry(0.36, 1.35, 16));
+  unwrapCylinderMetricUVs(radomeTipGeo, 0.01, 0.36, 1.35, JET_UV_TILE_M);
   radomeTipGeo.rotateX(-Math.PI / 2);
+  sanitizeAndComputeTangents(radomeTipGeo);
   const radomeTip = new THREE.Mesh(radomeTipGeo, trimMat);
   radomeTip.position.set(0, 0.05, -8.05);
   radomeTip.scale.set(1.0, 0.62, 1.0);
   body.add(radomeTip);
 
-  const pitot = new THREE.Mesh(track(new THREE.CylinderGeometry(0.025, 0.035, 1.1, 6)).rotateX(Math.PI / 2), titaniumMat);
+  const pitotGeo = track(new THREE.CylinderGeometry(0.025, 0.035, 1.1, 6)).rotateX(Math.PI / 2);
+  sanitizeAndComputeTangents(pitotGeo);
+  const pitot = new THREE.Mesh(pitotGeo, titaniumMat);
   pitot.position.set(0, 0.05, -9.0);
   body.add(pitot);
 
@@ -326,36 +377,40 @@ export function createFighterJet(
 
   // Gold-ITO tinted stealth bubble canopy reflecting Rayleigh sky IBL
   const canopyGeo = track(new THREE.SphereGeometry(0.84, 22, 16));
+  sanitizeAndComputeTangents(canopyGeo);
   const canopy = new THREE.Mesh(canopyGeo, canopyMat);
   canopy.position.set(0, 0.72, -2.55);
   canopy.scale.set(0.75, 0.74, 2.42);
   body.add(canopy);
 
-  // 4. Swept wings + blended LERX leading-edge root extensions
-  const wingGeo = track(createWingGeometry());
-  const lerxGeo = track(createLerxGeometry());
+  // 4. Swept wings + blended LERX leading-edge root extensions (properly wound mirrored left copies!)
+  const wingGeoRight = track(createWingGeometry());
+  const wingGeoLeft = track(createMirroredWingGeometry(wingGeoRight, JET_UV_TILE_M, 'wing'));
+  const lerxGeoRight = track(createLerxGeometry());
+  const lerxGeoLeft = track(createMirroredWingGeometry(lerxGeoRight, JET_UV_TILE_M, 'wing'));
   for (const side of [-1, 1]) {
-    const wing = new THREE.Mesh(wingGeo, hullMat);
+    const wing = new THREE.Mesh(side === -1 ? wingGeoLeft : wingGeoRight, hullMat);
     wing.position.set(side * 0.92, 0.04, 0.75);
-    if (side === -1) wing.scale.x = -1;
     body.add(wing);
 
-    const lerx = new THREE.Mesh(lerxGeo, hullMat);
+    const lerx = new THREE.Mesh(side === -1 ? lerxGeoLeft : lerxGeoRight, hullMat);
     lerx.position.set(side * 0.65, 0.14, -0.4);
-    if (side === -1) lerx.scale.x = -1;
     body.add(lerx);
   }
 
   // 5. Underwing pylons, drop tanks & wingtip AIM-9 Sidewinders + nav lights!
-  const railGeo = track(new THREE.BoxGeometry(0.22, 0.22, 2.9));
+  const railGeo = track(createMetricBoxGeometry(0.22, 0.22, 2.9, 2.0));
   const missileBodyGeo = track(new THREE.CylinderGeometry(0.11, 0.11, 2.6, 10)).rotateX(Math.PI / 2);
   const missileFinGeo = track(new THREE.BoxGeometry(0.46, 0.03, 0.42));
   const navLightGeo = track(new THREE.SphereGeometry(0.14, 8, 6));
   const navRedMat = track(new THREE.MeshBasicMaterial({ color: 0xff2b20 }));
   const navGreenMat = track(new THREE.MeshBasicMaterial({ color: 0x24ff6a }));
 
-  const pylonGeo = track(new THREE.BoxGeometry(0.18, 0.42, 1.8));
-  const fuelTankGeo = track(new THREE.CylinderGeometry(0.26, 0.22, 3.6, 12)).rotateX(Math.PI / 2);
+  const pylonGeo = track(createMetricBoxGeometry(0.18, 0.42, 1.8, 2.0));
+  const fuelTankGeo = track(new THREE.CylinderGeometry(0.26, 0.22, 3.6, 12));
+  unwrapCylinderMetricUVs(fuelTankGeo, 0.26, 0.22, 3.6, JET_UV_TILE_M);
+  fuelTankGeo.rotateX(Math.PI / 2);
+  sanitizeAndComputeTangents(fuelTankGeo);
 
   for (const side of [-1, 1]) {
     // Wingtip Sidewinder launch rail & missile
@@ -388,7 +443,7 @@ export function createFighterJet(
   }
 
   // 6. Sculpted canted twin air intakes with splitter plates & shadowed ducts
-  const intakeGeo = track(new THREE.BoxGeometry(0.92, 0.84, 4.9));
+  const intakeGeo = track(createExtrudedBoxGeometry(0.92, 0.84, 4.9, 0.08, JET_UV_TILE_M, 1));
   const intakeHoleGeo = track(new THREE.BoxGeometry(0.76, 0.68, 0.22));
   for (const side of [-1, 1]) {
     const intake = new THREE.Mesh(intakeGeo, hullMat);
@@ -430,7 +485,7 @@ export function createFighterJet(
   }
 
   // 8. Twin swept horizontal stabilators
-  const hStabGeo = track(new THREE.BoxGeometry(3.2, 0.15, 2.05));
+  const hStabGeo = track(createMetricBoxGeometry(3.2, 0.15, 2.05, JET_UV_TILE_M));
   for (const side of [-1, 1]) {
     const stab = new THREE.Mesh(hStabGeo, trimMat);
     stab.position.set(side * 2.25, -0.02, 5.15);
@@ -439,7 +494,10 @@ export function createFighterJet(
   }
 
   // 9. Twin segmented titanium turkey-feather exhaust nozzles with glowing liner rings
-  const nozzleOuterGeo = track(new THREE.CylinderGeometry(0.54, 0.72, 1.55, 16)).rotateX(Math.PI / 2);
+  const nozzleOuterGeo = track(new THREE.CylinderGeometry(0.54, 0.72, 1.55, 16));
+  unwrapCylinderMetricUVs(nozzleOuterGeo, 0.54, 0.72, 1.55, 2.4);
+  nozzleOuterGeo.rotateX(Math.PI / 2);
+  sanitizeAndComputeTangents(nozzleOuterGeo);
   const burnerRingGeo = track(new THREE.RingGeometry(0.32, 0.50, 18));
   for (const side of [-1, 1]) {
     const noz = new THREE.Mesh(nozzleOuterGeo, titaniumMat);
@@ -467,15 +525,16 @@ export function createFighterJet(
   const uvAttrO = plumeOuterGeo.attributes.uv;
   for (let i = 0; i < uvAttrO.count; i++) uvAttrO.setY(i, pPosO.getZ(i));
 
-  const coreDiscGeo = track(new THREE.CircleGeometry(0.56, 20));
+  const coreDiscGeo = track(new THREE.CircleGeometry(0.58, 20));
   const coreDiscMat = track(
     new THREE.MeshBasicMaterial({
-      color: 0xffd896,
+      color: 0xff8c24,
       transparent: true,
-      opacity: 0.92,
-      blending: THREE.AdditiveBlending,
+      opacity: 0.90,
+      blending: THREE.NormalBlending,
       depthWrite: false,
       side: THREE.DoubleSide,
+      toneMapped: false,
     }),
   );
 
@@ -483,7 +542,9 @@ export function createFighterJet(
     new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: 0 },
-        uIntensity: { value: 0.55 },
+        uIntensity: { value: 0.35 },
+        uIsOuter: { value: 0.0 },
+        uIgnition: { value: 0.0 },
       },
       vertexShader: SHOCK_DIAMOND_VERTEX_SHADER,
       fragmentShader: SHOCK_DIAMOND_FRAGMENT_SHADER,
@@ -498,13 +559,15 @@ export function createFighterJet(
     new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: 0 },
-        uIntensity: { value: 0.45 },
+        uIntensity: { value: 0.25 },
+        uIsOuter: { value: 1.0 },
+        uIgnition: { value: 0.0 },
       },
       vertexShader: SHOCK_DIAMOND_VERTEX_SHADER,
       fragmentShader: SHOCK_DIAMOND_FRAGMENT_SHADER,
       transparent: true,
       depthWrite: false,
-      blending: THREE.AdditiveBlending,
+      blending: THREE.NormalBlending,
       side: THREE.DoubleSide,
     }),
   );
@@ -513,25 +576,25 @@ export function createFighterJet(
   for (const side of [-1, 1]) {
     const inner = new THREE.Mesh(plumeInnerGeo, afterburnerMat);
     inner.position.set(side * 0.76, 0.06, 6.26);
-    inner.renderOrder = 9;
+    inner.renderOrder = 10;
     body.add(inner);
     afterburnerMeshes.push(inner);
 
     const outer = new THREE.Mesh(plumeOuterGeo, afterburnerOuterMat);
     outer.position.set(side * 0.76, 0.06, 6.22);
-    outer.renderOrder = 8;
+    outer.renderOrder = 9;
     body.add(outer);
     afterburnerMeshes.push(outer);
 
     // Incandescent inner turbine core disc staring directly back toward chase camera
     const core = new THREE.Mesh(coreDiscGeo, coreDiscMat);
     core.position.set(side * 0.76, 0.06, 6.28);
-    core.renderOrder = 10;
+    core.renderOrder = 11;
     body.add(core);
   }
 
-  // 11. Prandtl-Glauert Transonic Mach 1 Vapor Cone
-  const coneGeo = track(new THREE.CylinderGeometry(0.42, 6.6, 8.2, 32, 14, true));
+  // 11. Prandtl-Glauert Transonic Mach 1 Vapor Cone (fuselage-scaled, parented to aircraft body)
+  const coneGeo = track(new THREE.CylinderGeometry(0.72, 3.85, 4.6, 48, 24, true));
   coneGeo.rotateX(-Math.PI / 2);
   const vaporConeMat = track(
     new THREE.ShaderMaterial({
@@ -547,7 +610,7 @@ export function createFighterJet(
     }),
   );
   const vaporConeMesh = new THREE.Mesh(coneGeo, vaporConeMat);
-  vaporConeMesh.position.set(0, 0.14, 1.35);
+  vaporConeMesh.position.set(0, 0.18, 0.65);
   vaporConeMesh.visible = false;
   vaporConeMesh.renderOrder = 10;
   body.add(vaporConeMesh);
@@ -647,29 +710,46 @@ export function createFighterJet(
     strobeMesh: strobeMesh!,
     strobeMat,
     hitFlashMaterials,
-    updateEffects(time: number, shockIntensity: number, vaporIntensity: number, hitFlash: number) {
-      const power = Math.max(0.18, shockIntensity);
+    updateEffects(
+      time: number,
+      shockIntensity: number,
+      vaporIntensity: number,
+      hitFlash: number,
+      ignitionFlash = 0,
+    ) {
+      // At cruise (shockIntensity < 0.25), show only a dark smoldering amber turbine ember.
+      // On mil/afterburner (Shift), surge HDR emissive bloom on ignition and roar out fiery orange-gold + shock diamonds!
+      const raw = Math.max(0.0, Math.min(1.0, shockIntensity));
+      const abBoost = Math.pow(raw, 0.80);
+      const ign = Math.max(0.0, Math.min(1.0, ignitionFlash));
       afterburnerMat.uniforms.uTime.value = time;
-      afterburnerMat.uniforms.uIntensity.value = 0.34 + power * 0.64;
-      afterburnerOuterMat.uniforms.uTime.value = time * 1.24 + 0.7;
-      afterburnerOuterMat.uniforms.uIntensity.value = 0.22 + power * 0.44;
-      burnerRingMat.opacity = 0.38 + power * 0.52;
-      coreDiscMat.opacity = 0.28 + power * 0.42;
-      const coreScale = 0.64 + power * 0.36 + Math.sin(time * 55) * 0.03;
+      afterburnerMat.uniforms.uIntensity.value = 0.05 + abBoost * 0.95;
+      afterburnerMat.uniforms.uIgnition.value = ign;
+      afterburnerOuterMat.uniforms.uTime.value = time * 1.28 + 0.7;
+      afterburnerOuterMat.uniforms.uIntensity.value = 0.04 + abBoost * 0.96;
+      afterburnerOuterMat.uniforms.uIgnition.value = ign;
+
+      // HDR emissive ring & core disc feeding UnrealBloomPass -> ACESFilmicToneMapping OutputPass (deep fiery amber-orange ratio!)
+      const hdrCore = 0.85 + abBoost * 0.95 + ign * 0.72;
+      burnerRingMat.opacity = 0.24 + abBoost * 0.72;
+      burnerRingMat.color.setRGB(hdrCore * 1.0, hdrCore * (0.20 + abBoost * 0.09), hdrCore * (0.02 + ign * 0.04));
+      coreDiscMat.opacity = 0.22 + abBoost * 0.74;
+      const coreScale = 0.56 + abBoost * 0.48 + ign * 0.20 + Math.sin(time * 55) * 0.03;
       coreDiscMat.color.setRGB(
-        1.0,
-        0.58 + power * 0.28,
-        0.22 + power * 0.32,
+        hdrCore * 1.0,
+        hdrCore * (0.14 + abBoost * 0.14 + ign * 0.08),
+        hdrCore * (0.015 + abBoost * 0.03 + ign * 0.04),
       );
 
-      const plumeLen = 2.8 + power * 12.6;
-      const plumeRad = 0.68 + power * 0.28;
+      // Keep cruise flame short/tucked inside dark titanium nozzles; roar out huge fiery plume on afterburner!
+      const plumeLen = 0.9 + abBoost * 16.5 + ign * 3.5;
+      const plumeRad = 0.58 + abBoost * 0.42 + ign * 0.16;
       for (let i = 0; i < afterburnerMeshes.length; i++) {
         const isOuter = i % 2 === 1;
         afterburnerMeshes[i].scale.set(
-          plumeRad * (isOuter ? 1.16 : 0.84),
-          plumeRad * (isOuter ? 1.16 : 0.84),
-          plumeLen * (isOuter ? 1.14 : 0.96),
+          plumeRad * (isOuter ? 1.26 : 0.84),
+          plumeRad * (isOuter ? 1.26 : 0.84),
+          plumeLen * (isOuter ? 1.18 : 0.96),
         );
       }
       // Subtle flicker pulse on inner incandescent exhaust core discs
@@ -683,8 +763,10 @@ export function createFighterJet(
       vaporConeMat.uniforms.uIntensity.value = vaporIntensity;
       vaporConeMesh.visible = vaporIntensity > 0.02;
       if (vaporConeMesh.visible) {
-        const pulse = 1.0 + Math.sin(time * 32) * 0.025;
-        vaporConeMesh.scale.set(pulse * (0.9 + vaporIntensity * 0.16), pulse * (0.9 + vaporIntensity * 0.16), 1.0);
+        const pulse = 1.0 + Math.sin(time * 32) * 0.02;
+        const rScale = pulse * (0.86 + vaporIntensity * 0.18);
+        const zScale = 0.90 + vaporIntensity * 0.16;
+        vaporConeMesh.scale.set(rScale, rScale, zScale);
       }
 
       // Crisp rhythmic anti-collision beacon strobe
@@ -750,6 +832,7 @@ export function createVortexRibbon(maxPoints = 48, color = 0xf4f9ff): VortexRibb
     uniforms: {
       uColor: { value: new THREE.Color(color) },
       uOpacity: { value: 0.52 },
+      uTime: { value: 0 },
     },
     vertexShader: VORTEX_RIBBON_VERTEX_SHADER,
     fragmentShader: VORTEX_RIBBON_FRAGMENT_SHADER,
@@ -796,22 +879,34 @@ export function createVortexRibbon(maxPoints = 48, color = 0xf4f9ff): VortexRibb
         const pPrev = points[prevIdx];
 
         _rDir.subVectors(p, pPrev);
-        if (_rDir.lengthSq() < 1e-4) _rDir.set(0, 0, -1);
+        const segLenSq = _rDir.lengthSq();
+        const validSeg = i < ribbon.count && segLenSq > 1e-4 && segLenSq < 6400;
+        if (segLenSq < 1e-4) _rDir.set(0, 0, -1);
         else _rDir.normalize();
 
-        _rToCam.subVectors(camPos, p).normalize();
-        _rSide.crossVectors(_rDir, _rToCam).normalize();
+        _rToCam.subVectors(camPos, p);
+        if (_rToCam.lengthSq() < 1e-4) _rToCam.set(0, 1, 0);
+        else _rToCam.normalize();
+        _rSide.crossVectors(_rDir, _rToCam);
+        if (_rSide.lengthSq() < 1e-4) _rSide.set(1, 0, 0);
+        else _rSide.normalize();
 
-        const age = i / (maxPoints - 1);
-        const w = width * (0.42 + age * 1.45) * (i < ribbon.count ? 1 : 0);
+        const age = i / Math.max(1, maxPoints - 1);
+        // Offset centerline with helical corkscrew turbulence so width NEVER collapses or inverts!
+        const t = material.uniforms.uTime.value;
+        const swirl = Math.sin(age * 14.0 - t * 6.0) * age * 0.55;
+        const w = validSeg ? width * (0.46 + Math.pow(age, 0.68) * 1.85) : 0;
 
+        const cx = p.x + _rSide.x * swirl;
+        const cy = p.y + _rSide.y * swirl + age * 0.35;
+        const cz = p.z + _rSide.z * swirl;
         const vi = i * 2;
-        posArr[vi * 3 + 0] = p.x + _rSide.x * w;
-        posArr[vi * 3 + 1] = p.y + _rSide.y * w;
-        posArr[vi * 3 + 2] = p.z + _rSide.z * w;
-        posArr[(vi + 1) * 3 + 0] = p.x - _rSide.x * w;
-        posArr[(vi + 1) * 3 + 1] = p.y - _rSide.y * w;
-        posArr[(vi + 1) * 3 + 2] = p.z - _rSide.z * w;
+        posArr[vi * 3 + 0] = cx + _rSide.x * w;
+        posArr[vi * 3 + 1] = cy + _rSide.y * w;
+        posArr[vi * 3 + 2] = cz + _rSide.z * w;
+        posArr[(vi + 1) * 3 + 0] = cx - _rSide.x * w;
+        posArr[(vi + 1) * 3 + 1] = cy - _rSide.y * w;
+        posArr[(vi + 1) * 3 + 2] = cz - _rSide.z * w;
       }
       geometry.attributes.position.needsUpdate = true;
       material.uniforms.uOpacity.value = opacity;

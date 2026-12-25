@@ -49,17 +49,18 @@ export const SUN_DIRECTION_GLSL = /* glsl */ `
     float dist = length(toFrag);
     vec3 dir = toFrag / max(dist, 0.001);
 
-    // Height-attenuated Rayleigh optical depth (denser near bay level, clearer high up)
+    // Height-attenuated Rayleigh optical depth with near-distance ramp so close/midground stays crisp
     float avgH = max(0.0, (worldPos.y + camPos.y) * 0.5);
     float density = exp(-avgH / 620.0) * 0.00024 + 0.000085;
     float transmittance = exp(-dist * density);
-    float fogAmount = clamp(1.0 - transmittance, 0.0, 0.94);
+    float distFade = smoothstep(380.0, 1400.0, dist);
+    float fogAmount = clamp(1.0 - transmittance, 0.0, 0.78) * distFade;
 
-    // Far peaks shift authentically Rayleigh blue away from sun, warm amber toward sun
-    float sunDot = max(dot(dir, sunDir), 0.0);
-    vec3 blueScatter = vec3(0.32, 0.53, 0.82);
-    vec3 goldScatter = vec3(0.94, 0.74, 0.52);
-    vec3 scatterCol = mix(blueScatter, goldScatter, pow(sunDot, 5.0) * 0.62);
+    // Clamped Rayleigh blue away from sun, restrained warm amber toward sun (prevents sunward washout)
+    float sunDot = clamp(dot(dir, sunDir), 0.0, 1.0);
+    vec3 blueScatter = vec3(0.28, 0.49, 0.78);
+    vec3 goldScatter = vec3(0.76, 0.62, 0.46);
+    vec3 scatterCol = mix(blueScatter, goldScatter, clamp(pow(sunDot, 6.0) * 0.42, 0.0, 0.42));
 
     return mix(col, scatterCol, fogAmount);
   }
@@ -616,34 +617,73 @@ export const SHOCK_DIAMOND_VERTEX_SHADER = /* glsl */ `
 export const SHOCK_DIAMOND_FRAGMENT_SHADER = /* glsl */ `
   uniform float uTime;
   uniform float uIntensity;
+  uniform float uIsOuter;
+  uniform float uIgnition;
   varying vec2 vUv;
   varying vec3 vNormalView;
+
+  float abHash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+  }
+
+  float abNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(abHash(i), abHash(i + vec2(1.0, 0.0)), f.x),
+      mix(abHash(i + vec2(0.0, 1.0)), abHash(i + vec2(1.0, 1.0)), f.x),
+      f.y
+    );
+  }
 
   void main() {
     // vUv.y: 0 = nozzle throat, 1 = tapered supersonic tip
     float t = clamp(vUv.y, 0.0, 1.0);
-    // Keep plume visible from both side-on orbit and rear chase view without clipping solid white
     float facing = abs(vNormalView.z);
-    float radialCore = mix(0.45, 0.92, pow(facing, 0.55));
+    // Soft centerline falloff on inner core so Mach diamonds read as solid glowing cones, NOT hollow donut rings!
+    float radialCore = uIsOuter > 0.5
+      ? mix(0.45, 1.0, pow(facing, 0.72))
+      : pow(facing, 1.35);
 
-    // Crisp supersonic Mach shock diamond compression nodes traveling rapidly downstream
-    float wave = cos((t * 10.5 - uTime * 5.8) * 3.14159265);
-    float diamond = pow(max(0.0, wave), 6.0) * smoothstep(0.04, 0.16, t) * smoothstep(0.95, 0.24, t);
-    float coreEnvelope = smoothstep(0.0, 0.05, t) * pow(max(0.0, 1.0 - t), 1.45);
+    // High-speed turbulent exhaust shear flow
+    float flow = abNoise(vec2(vUv.x * 7.0, t * 8.0 - uTime * 28.0)) * 0.6
+               + abNoise(vec2(vUv.x * 14.0 + 2.3, t * 18.0 - uTime * 46.0)) * 0.4;
+    float flicker = 0.90 + 0.10 * sin(uTime * 68.0 + t * 21.0) * cos(uTime * 41.0 - t * 11.0);
 
-    // Photographic jet exhaust color ramp: bright amber-white throat -> deep sapphire/violet shock -> fiery orange tail
-    vec3 rootCol = vec3(1.0, 0.78, 0.38);
-    vec3 innerBlue = vec3(0.22, 0.52, 1.0);
-    vec3 diamondCol = vec3(1.0, 0.92, 0.62);
-    vec3 tipCol = vec3(1.0, 0.28, 0.04);
+    // Smooth supersonic Mach shock diamond pulses along exhaust centerline
+    float wave = cos((t * 10.5 - uTime * 7.2) * 3.14159265);
+    float diamond = pow(max(0.0, wave), 3.4) * smoothstep(0.02, 0.14, t) * smoothstep(0.92, 0.24, t);
+    float env = smoothstep(0.0, 0.06, t) * pow(max(0.0, 1.0 - t), uIsOuter > 0.5 ? 1.25 : 1.45);
+    float abGate = smoothstep(0.16, 0.46, uIntensity);
 
-    vec3 col = mix(rootCol, innerBlue, smoothstep(0.0, 0.22, t));
-    col = mix(col, tipCol, smoothstep(0.22, 0.76, t));
-    col = mix(col, diamondCol, diamond * 0.92);
-
-    float flicker = 0.90 + 0.10 * sin(uTime * 64.0 + t * 18.0) * cos(uTime * 39.0 - t * 9.0);
-    float alpha = (coreEnvelope * 0.52 + diamond * 0.88) * radialCore * clamp(uIntensity, 0.22, 1.0) * flicker;
-    gl_FragColor = vec4(col * (0.72 + diamond * 1.45), clamp(alpha, 0.0, 0.92));
+    float igniteBoost = 1.0 + clamp(uIgnition, 0.0, 1.0) * 1.15;
+    vec3 col;
+    float alpha;
+    if (uIsOuter > 0.5) {
+      // Outer roaring fiery amber-orange -> deep crimson shear flame (NormalBlending so blue sky/water never washes it out!)
+      vec3 oRoot = vec3(1.0, 0.50, 0.08);
+      vec3 oMid = vec3(1.0, 0.24, 0.02);
+      vec3 oTail = vec3(0.68, 0.07, 0.01);
+      col = mix(oRoot, oMid, smoothstep(0.0, 0.38, t));
+      col = mix(col, oTail, smoothstep(0.38, 0.94, t));
+      col *= (0.86 + flow * 0.44) * flicker;
+      float hdrOuter = (1.15 + abGate * 0.52) * igniteBoost;
+      alpha = env * (0.48 + flow * 0.42) * radialCore * (0.06 + abGate * 0.94) * flicker;
+      gl_FragColor = vec4(col * hdrOuter, clamp(alpha, 0.0, 0.92));
+    } else {
+      // Inner core: fiery orange-gold turbine throat -> subtle violet-sapphire rim -> HDR amber-cream shock diamonds
+      vec3 iRoot = vec3(1.0, 0.56, 0.10);
+      vec3 iBlue = vec3(0.28, 0.32, 0.92);
+      vec3 iDiamond = vec3(1.0, 0.68, 0.20);
+      vec3 iTip = vec3(1.0, 0.26, 0.03);
+      col = mix(iRoot, iBlue, smoothstep(0.02, 0.18, t) * 0.32);
+      col = mix(col, iTip, smoothstep(0.24, 0.76, t));
+      col = mix(col, iDiamond, diamond * 0.90);
+      float hdrInner = (0.88 + diamond * 1.45 + abGate * 0.38) * igniteBoost;
+      alpha = (env * 0.52 + diamond * 0.80) * radialCore * (0.05 + abGate * 0.95) * flicker;
+      gl_FragColor = vec4(col * hdrInner, clamp(alpha, 0.0, 0.96));
+    }
   }
 `;
 
@@ -651,9 +691,11 @@ export const VORTEX_RIBBON_VERTEX_SHADER = /* glsl */ `
   attribute float aAge;
   varying float vAge;
   varying float vSide;
+  varying float vU;
   void main() {
     vAge = aAge;
     vSide = uv.y;
+    vU = uv.x;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
   }
 `;
@@ -661,25 +703,55 @@ export const VORTEX_RIBBON_VERTEX_SHADER = /* glsl */ `
 export const VORTEX_RIBBON_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uColor;
   uniform float uOpacity;
+  uniform float uTime;
   varying float vAge;
   varying float vSide;
+  varying float vU;
+
+  float vHash(vec2 p) {
+    return fract(sin(dot(p, vec2(41.7, 289.3))) * 43758.5453);
+  }
+
+  float vNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(vHash(i), vHash(i + vec2(1.0, 0.0)), f.x),
+      mix(vHash(i + vec2(0.0, 1.0)), vHash(i + vec2(1.0, 1.0)), f.x),
+      f.y
+    );
+  }
 
   void main() {
-    // Smooth exponential fade from crisp white wingtip into dissolving vapor mist
-    float along = pow(max(0.0, 1.0 - vAge), 2.15) * smoothstep(0.0, 0.04, vAge);
-    float across = sin(vSide * 3.14159265);
-    float alpha = along * across * uOpacity;
-    gl_FragColor = vec4(uColor, clamp(alpha, 0.0, 0.72));
+    // Silky, feathery aerodynamic wingtip vortex ribbons with organic scrolling breakup
+    float warp = vNoise(vec2(vAge * 7.5 - uTime * 2.8, vSide * 2.5)) * 0.20 - 0.10;
+    float side = clamp(vSide + warp * (0.20 + vAge * 1.15), 0.0, 1.0);
+
+    float fbm = vNoise(vec2(vAge * 10.0 - uTime * 4.2, side * 5.2)) * 0.58
+              + vNoise(vec2(vAge * 21.0 - uTime * 7.2 + 4.1, side * 10.0)) * 0.28
+              + vNoise(vec2(vAge * 38.0 - uTime * 11.0 + 9.7, side * 16.0)) * 0.14;
+
+    float along = pow(max(0.0, 1.0 - vAge), 1.35) * smoothstep(0.0, 0.04, vAge);
+    float across = pow(max(0.0, sin(side * 3.14159265)), 1.55);
+    float wisp = 0.42 + 0.58 * smoothstep(0.20 + vAge * 0.24, 0.78, fbm + (1.0 - vAge) * 0.22);
+
+    float alpha = along * across * wisp * uOpacity;
+    vec3 mistCol = mix(uColor * 0.92, vec3(1.0, 0.99, 0.97), fbm * 0.55);
+    gl_FragColor = vec4(mistCol, clamp(alpha, 0.0, 0.78));
   }
 `;
 
 export const VAPOR_CONE_VERTEX_SHADER = /* glsl */ `
   varying vec2 vUv;
   varying vec3 vNormalView;
+  varying float vCamDist;
   void main() {
     vUv = uv;
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    vCamDist = length(mvPos.xyz);
     vNormalView = normalize(normalMatrix * normal);
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mvPos;
   }
 `;
 
@@ -688,6 +760,7 @@ export const VAPOR_CONE_FRAGMENT_SHADER = /* glsl */ `
   uniform float uIntensity;
   varying vec2 vUv;
   varying vec3 vNormalView;
+  varying float vCamDist;
 
   float hash(vec2 p) {
     return fract(sin(dot(p, vec2(41.1, 289.7))) * 43758.5453);
@@ -705,15 +778,25 @@ export const VAPOR_CONE_FRAGMENT_SHADER = /* glsl */ `
   }
 
   void main() {
-    // vUv.y: 0 = leading shock lip, 1 = trailing mist skirt
-    float leadingEdge = smoothstep(0.0, 0.12, vUv.y);
-    float trailingEdge = smoothstep(1.0, 0.18, vUv.y);
-    float streaks = vnoise(vec2(vUv.x * 16.0, vUv.y * 5.0 - uTime * 9.0)) * 0.65
-                  + vnoise(vec2(vUv.x * 32.0 + 3.1, vUv.y * 10.0 - uTime * 15.0)) * 0.35;
-    float fresnel = pow(1.0 - abs(vNormalView.z), 0.75) * 0.65 + 0.35;
+    // CylinderGeometry rotated -PI/2 puts apex at -Z (vUv.y = 1.0) and wide trailing skirt at +Z (vUv.y = 0.0)
+    float leadingEdge = smoothstep(1.0, 0.84, vUv.y);
+    float trailingEdge = smoothstep(0.0, 0.58, vUv.y);
+    float radial = leadingEdge * trailingEdge;
 
-    float alpha = leadingEdge * trailingEdge * (0.48 + streaks * 0.68) * fresnel * uIntensity * 0.88;
-    vec3 col = mix(vec3(0.95, 0.97, 1.0), vec3(1.0, 0.90, 0.78), 0.2);
-    gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.85));
+    // Wispy airflow condensation streaks racing aft along the shock cone
+    float streaks = vnoise(vec2(vUv.x * 18.0, vUv.y * 6.0 + uTime * 9.5)) * 0.65
+                  + vnoise(vec2(vUv.x * 36.0 + 3.1, vUv.y * 12.0 + uTime * 16.0)) * 0.35;
+
+    // True Fresnel / grazing view-angle falloff so the cone wraps the fuselage silhouette instead of flooding the frame
+    float ndv = abs(vNormalView.z);
+    float fresnel = pow(clamp(1.0 - ndv, 0.0, 1.0), 1.35);
+    float viewFade = 0.10 + 1.18 * fresnel;
+
+    // Prevent whiteout haze if the camera gets close to the cone surface
+    float camFade = smoothstep(6.0, 14.0, vCamDist);
+
+    float alpha = radial * (0.48 + streaks * 0.52) * viewFade * camFade * uIntensity * 0.82;
+    vec3 col = mix(vec3(0.92, 0.96, 1.0), vec3(1.0, 0.94, 0.86), 0.14);
+    gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.76));
   }
 `;
