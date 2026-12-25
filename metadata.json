@@ -1,0 +1,6 @@
+{
+  "name": "Mach Horizon",
+  "description": "3D aerial combat flight simulator featuring hydraulically eroded geometry clipmap terrain, Rayleigh atmospheric scattering, crepuscular bridge rays, WFC city streets with interior-mapped skyscrapers, shock diamonds, wingtip vortices, Mach 1 vapor cone, and dynamic auto-targeting combat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
